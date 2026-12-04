@@ -576,7 +576,8 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
         /// <summary>
         /// PreservePrimaryKeyIdentity: the same entity was loaded more than once (e.g. via different include paths).
         /// Navigations that are loaded on this instance, but not (yet) on the earlier clone, are cloned and added to the earlier clone.
-        /// Navigations that are loaded on both are visited as well, so deeper includes on this instance are merged too.
+        /// Navigations that are loaded on both are visited as well, so deeper includes on this instance are merged too,
+        /// and collection items that are only loaded on this instance are added to the collection of the earlier clone.
         /// </summary>
         private static void MergeNavigationProperties(this DbContext source, object entity, string definingNavigationName, IReadOnlyEntityType definingEntityType, object earlierClonedEntity, CloneContext context)
         {
@@ -620,15 +621,68 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
             // Both loaded: visit the related entities, so navigations included deeper on this instance are merged as well.
             if (isCollection)
             {
+                // The collections can contain different items, e.g. when the same entity is loaded via
+                // include paths with different filters (filtered include). Add the items that are missing.
+                var missingClonedItems = new List<object>();
                 foreach (var item in (IEnumerable)navigationValue)
                 {
-                    source.InternalClone(item, navigationName, declaringEntityType, context);
+                    var clonedItem = source.InternalClone(item, navigationName, declaringEntityType, context);
+
+                    // Reference check: entities may override Equals, but we need to know whether this exact clone is present.
+                    if (!((IEnumerable)earlierNavigationValue).Cast<object>().Any(existing => ReferenceEquals(existing, clonedItem)) &&
+                        !missingClonedItems.Any(missing => ReferenceEquals(missing, clonedItem)))
+                    {
+                        missingClonedItems.Add(clonedItem);
+                    }
+                }
+
+                if (missingClonedItems.Count > 0)
+                {
+                    AddToCollection(navigation, earlierClonedEntity, earlierNavigationValue, missingClonedItems);
                 }
             }
             else
             {
                 source.InternalClone(navigationValue, navigationName, declaringEntityType, context);
             }
+        }
+
+        private static void AddToCollection(IReadOnlyPropertyBase navigation, object entity, object collection, List<object> itemsToAdd)
+        {
+            var collectionItemType = navigation.ClrType.IsArray
+                ? navigation.ClrType.GetElementType()
+                : navigation.ClrType.GenericTypeArguments[0];
+
+            // Mutable non-generic list (List<T>, Collection<T>, ...)
+            if (collection is IList list && !list.IsReadOnly && !list.IsFixedSize)
+            {
+                foreach (var item in itemsToAdd)
+                {
+                    list.Add(item);
+                }
+                return;
+            }
+
+            // Mutable generic collection (HashSet<T>, ...)
+            var genericCollectionType = typeof(ICollection<>).MakeGenericType(collectionItemType);
+            if (genericCollectionType.IsInstanceOfType(collection) &&
+                !(bool)genericCollectionType.GetProperty(nameof(ICollection<object>.IsReadOnly)).GetValue(collection))
+            {
+                var addMethod = genericCollectionType.GetMethod(nameof(ICollection<object>.Add));
+                foreach (var item in itemsToAdd)
+                {
+                    addMethod.Invoke(collection, new[] { item });
+                }
+                return;
+            }
+
+            // Fixed size or read-only (e.g. arrays): replace with a new collection of the same type containing all items.
+            var allItems = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(collectionItemType));
+            foreach (var item in ((IEnumerable)collection).Cast<object>().Concat(itemsToAdd))
+            {
+                allItems.Add(item);
+            }
+            navigation.PropertyInfo.SetValue(entity, ConvertToCollectionType(collection.GetType(), collectionItemType, allItems));
         }
 
         #endregion
