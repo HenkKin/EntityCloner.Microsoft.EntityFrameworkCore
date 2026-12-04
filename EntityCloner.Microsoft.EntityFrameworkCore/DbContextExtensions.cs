@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using EntityCloner.Microsoft.EntityFrameworkCore.Internal;
 using Microsoft.EntityFrameworkCore;
@@ -19,7 +20,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
         {
             var entities = await queryable.AsNoTracking().ToListAsync();
 
-            var clonedEntities = source.InternalCloneCollection(new Dictionary<object, object>(), typeof(TEntity), null, null, entities, options ?? new CloneOptions());
+            var clonedEntities = source.InternalCloneCollection(new CloneContext(options), typeof(TEntity), null, null, entities);
 
             return clonedEntities.Cast<TEntity>().ToList();
         }
@@ -39,7 +40,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                     throw new ArgumentException("Argument should be a known entity of the DbContext", nameof(entityOrListOfEntities));
                 }
 
-                var clonedEntities = source.InternalCloneCollection(new Dictionary<object, object>(), entityClrType, null, null, (IEnumerable)entityOrListOfEntities, options ?? new CloneOptions());
+                var clonedEntities = source.InternalCloneCollection(new CloneContext(options), entityClrType, null, null, (IEnumerable)entityOrListOfEntities);
 
                 return (TEntity)clonedEntities;
             }
@@ -51,7 +52,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                 throw new ArgumentException("Argument should be a known entity of the DbContext", nameof(entityOrListOfEntities));
             }
 
-            var clonedEntity = (TEntity)source.InternalClone(entityOrListOfEntities, null, null, new Dictionary<object, object>(), options ?? new CloneOptions());
+            var clonedEntity = (TEntity)source.InternalClone(entityOrListOfEntities, null, null, new CloneContext(options));
 
             return await Task.FromResult(clonedEntity);
         }
@@ -94,81 +95,77 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
             var entity = await clonableQueryable.Queryable.SingleAsync();
 
-            var clonedEntity = (TEntity)source.InternalClone(entity, null, null, new Dictionary<object, object>(), new CloneOptions());
+            // Use the passed options (previously a new CloneOptions() was used here, so the passed options were ignored)
+            var clonedEntity = (TEntity)source.InternalClone(entity, null, null, new CloneContext(options));
 
             return clonedEntity;
         }
 
-        private static object InternalClone(this DbContext source, object entity, string definingNavigationName, IReadOnlyEntityType definingEntityType, Dictionary<object, object> references, CloneOptions options)
+        private static object InternalClone(this DbContext source, object entity, string definingNavigationName, IReadOnlyEntityType definingEntityType, CloneContext context)
         {
-            if (!options.PreservePrimaryKeyIdentity)
+            // This source instance has already been handled (cycles via inverse navigations): return its clone.
+            if (context.ClonesBySourceInstance.TryGetValue(entity, out var cloneOfInstance))
             {
-                if (references.ContainsKey(entity))
-                {
-                    return references[entity];
-                }
+                return cloneOfInstance;
             }
 
-            object clonedEntity;
-
-            if(options.SerializationMethod == SerializationMethods.SystemTextJson)
+            if (context.Options.PreservePrimaryKeyIdentity)
             {
-                System.Text.Json.JsonSerializerOptions jsonSerializerOptions = new()
+                var primaryKey = source.CreatePrimaryKey(entity);
+                if (primaryKey != null && context.ClonesByPrimaryKey.TryGetValue(primaryKey, out var earlierClonedEntity))
                 {
-                    ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.Preserve,
-                    WriteIndented = true
-                };
-                string jsonString = System.Text.Json.JsonSerializer.Serialize(entity, jsonSerializerOptions);
-                clonedEntity = System.Text.Json.JsonSerializer.Deserialize(jsonString, entity.GetType(), jsonSerializerOptions);
+                    // Same entity (by primary key) loaded as another instance, e.g. via another include path.
+                    // Reuse the earlier clone and add the navigations that were only loaded on this instance.
+                    context.ClonesBySourceInstance.Add(entity, earlierClonedEntity);
+                    source.MergeNavigationProperties(entity, definingNavigationName, definingEntityType, earlierClonedEntity, context);
+                    return earlierClonedEntity;
+                }
+
+                var clonedEntityWithKey = source.CreateShallowClone(entity, context);
+                context.ClonesBySourceInstance.Add(entity, clonedEntityWithKey);
+                if (primaryKey != null)
+                {
+                    context.ClonesByPrimaryKey.Add(primaryKey, clonedEntityWithKey);
+                }
+
+                source.ResetEntityProperties(entity, definingNavigationName, definingEntityType, clonedEntityWithKey);
+                source.ResetNavigationProperties(entity, definingNavigationName, definingEntityType, clonedEntityWithKey, context);
+                return clonedEntityWithKey;
+            }
+
+            var clonedEntity = source.CreateShallowClone(entity, context);
+            context.ClonesBySourceInstance.Add(entity, clonedEntity);
+
+            source.ResetEntityProperties(entity, definingNavigationName, definingEntityType, clonedEntity);
+            source.ResetNavigationProperties(entity, definingNavigationName, definingEntityType, clonedEntity, context);
+
+            return clonedEntity;
+        }
+
+        /// <summary>
+        /// Clones only the entity itself (scalar, complex and unmapped properties) via a json roundtrip.
+        /// EF Core navigations are excluded from serialization: they are cloned one by one by <see cref="ResetNavigationProperties"/>.
+        /// Without this exclusion every entity was serialized together with the complete graph reachable via its
+        /// (inverse) navigations, which made cloning O(n^2) in the number of entities.
+        /// </summary>
+        private static object CreateShallowClone(this DbContext source, object entity, CloneContext context)
+        {
+            var serializers = ModelSerializers.For(source.Model);
+            var entityClrType = entity.GetType();
+
+            if (context.Options.SerializationMethod == SerializationMethods.SystemTextJson)
+            {
+                string jsonString = System.Text.Json.JsonSerializer.Serialize(entity, entityClrType, serializers.SystemTextJsonOptions);
+                return System.Text.Json.JsonSerializer.Deserialize(jsonString, entityClrType, serializers.SystemTextJsonOptions);
             }
             else // Default SerializationMethods.NewtonsoftJson
             {
-                var jsonSettings = new Newtonsoft.Json.JsonSerializerSettings
-                {
-                    PreserveReferencesHandling = Newtonsoft.Json.PreserveReferencesHandling.All,
-                    TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Auto,
-                    ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore
-                };
-                string jsonString = Newtonsoft.Json.JsonConvert.SerializeObject(entity, jsonSettings);
-                clonedEntity = Newtonsoft.Json.JsonConvert.DeserializeObject(jsonString, entity.GetType(), jsonSettings);
+                string jsonString = Newtonsoft.Json.JsonConvert.SerializeObject(entity, serializers.NewtonsoftJsonSettings);
+                return Newtonsoft.Json.JsonConvert.DeserializeObject(jsonString, entityClrType, serializers.NewtonsoftJsonSettings);
             }
-
-            var primaryKeyStringOrInstance = options.PreservePrimaryKeyIdentity ? source.CreatePrimaryKeyStringOrInstance(entity, options) : entity;
-            var isEarlierClonedEntity = references.ContainsKey(primaryKeyStringOrInstance);
-            if (options.PreservePrimaryKeyIdentity && isEarlierClonedEntity)
-            {
-                var earlierClonedEntity = references[primaryKeyStringOrInstance];
-                source.MergeNavigationProperties(earlierClonedEntity, clonedEntity, definingNavigationName, definingEntityType);
-                return earlierClonedEntity;
-            }
-            else
-            {
-                references.Add(primaryKeyStringOrInstance, clonedEntity);
-            }
-
-            // source.CloneOwnedEntityProperties(entity, definingNavigationName, definingEntityType, references, clonedEntity);
-
-            source.ResetEntityProperties(entity, definingNavigationName, definingEntityType, clonedEntity);
-
-            source.ResetNavigationProperties(entity, definingNavigationName, definingEntityType, references, clonedEntity, options);
-
-            return clonedEntity;
         }
 
-        //private static void CloneOwnedEntityProperties(this DbContext source, object entity, string definingNavigationName, IEntityType definingEntityType, Dictionary<object, object> references, object clonedEntity)
-        //{
-        //    foreach (var navigation in source.FindCurrentEntityType(entity.GetType(), definingNavigationName, definingEntityType).GetNavigations())
-        //    {
-        //        var navigationValue = navigation.PropertyInfo.GetValue(entity);
-
-        //        if(navigation.ForeignKey.DeclaringEntityType.DefiningEntityType != null && navigation.ForeignKey.DeclaringEntityType.DefiningNavigationName != null)
-        //        {
-        //            navigation.PropertyInfo.SetValue(clonedEntity, navigationValue);
-        //        }            
-        //    }
-        //}
-
-        private static IEnumerable InternalCloneCollection(this DbContext source, Dictionary<object, object> references, Type collectionItemType, string definingNavigationName, IReadOnlyEntityType definingEntityType, IEnumerable collectionValue, CloneOptions options)
+        private static IEnumerable InternalCloneCollection(this DbContext source, CloneContext context, Type collectionItemType, string definingNavigationName, IReadOnlyEntityType definingEntityType, IEnumerable collectionValue)
         {
             // https://learn.microsoft.com/en-us/ef/core/modeling/relationships/navigations#collection-types
             // The underlying collection instance must be implement ICollection<T>, and must have a working Add method. It is common to use List<T> or HashSet<T>
@@ -179,11 +176,119 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
             }
             foreach (var item in collectionValue)
             {
-                var clonedItemValue = source.InternalClone(item, definingNavigationName, definingEntityType, references, options);
+                var clonedItemValue = source.InternalClone(item, definingNavigationName, definingEntityType, context);
                 list.Add(clonedItemValue);
             }
 
             return (IEnumerable)ConvertToCollectionType(collectionValue.GetType(), collectionItemType, list);
+        }
+
+        private sealed class CloneContext
+        {
+            public CloneContext(CloneOptions options)
+            {
+                Options = options ?? new CloneOptions();
+            }
+
+            public CloneOptions Options { get; }
+
+            /// <summary>Source instance => cloned instance (reference equality).</summary>
+            public Dictionary<object, object> ClonesBySourceInstance { get; } = new Dictionary<object, object>(ReferenceEqualityComparer.Instance);
+
+            /// <summary>Primary key => cloned instance, only used when <see cref="CloneOptions.PreservePrimaryKeyIdentity"/> is enabled.</summary>
+            public Dictionary<PrimaryKey, object> ClonesByPrimaryKey { get; } = new Dictionary<PrimaryKey, object>();
+        }
+
+        #endregion
+
+        #region Serializers
+
+        /// <summary>
+        /// Serializer settings per EF Core model, cached because building them (and the serializers' contract/metadata caches) is expensive.
+        /// </summary>
+        private sealed class ModelSerializers
+        {
+            private static readonly ConditionalWeakTable<IModel, ModelSerializers> Cache = new ConditionalWeakTable<IModel, ModelSerializers>();
+
+            public static ModelSerializers For(IModel model) => Cache.GetValue(model, m => new ModelSerializers(m));
+
+            private readonly IReadOnlyDictionary<Type, HashSet<string>> _navigationNamesByClrType;
+
+            public Newtonsoft.Json.JsonSerializerSettings NewtonsoftJsonSettings { get; }
+            public System.Text.Json.JsonSerializerOptions SystemTextJsonOptions { get; }
+
+            private ModelSerializers(IModel model)
+            {
+                _navigationNamesByClrType = model.GetEntityTypes()
+                    .GroupBy(entityType => entityType.ClrType)
+                    .ToDictionary(
+                        group => group.Key,
+                        group => new HashSet<string>(group.SelectMany(entityType =>
+                            entityType.GetNavigations().Select(n => n.Name)
+                                .Concat(entityType.GetSkipNavigations().Select(n => n.Name)))));
+
+                NewtonsoftJsonSettings = new Newtonsoft.Json.JsonSerializerSettings
+                {
+                    PreserveReferencesHandling = Newtonsoft.Json.PreserveReferencesHandling.All,
+                    TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Auto,
+                    ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore,
+                    ContractResolver = new IgnoreNavigationsContractResolver(IsNavigation)
+                };
+
+                var typeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver();
+                typeInfoResolver.Modifiers.Add(typeInfo =>
+                {
+                    if (typeInfo.Kind != System.Text.Json.Serialization.Metadata.JsonTypeInfoKind.Object)
+                    {
+                        return;
+                    }
+
+                    for (int i = typeInfo.Properties.Count - 1; i >= 0; i--)
+                    {
+                        if (typeInfo.Properties[i].AttributeProvider is PropertyInfo propertyInfo && IsNavigation(typeInfo.Type, propertyInfo.Name))
+                        {
+                            typeInfo.Properties.RemoveAt(i);
+                        }
+                    }
+                });
+
+                SystemTextJsonOptions = new System.Text.Json.JsonSerializerOptions
+                {
+                    ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.Preserve,
+                    TypeInfoResolver = typeInfoResolver
+                };
+            }
+
+            private bool IsNavigation(Type clrType, string propertyName)
+            {
+                // Walk the type hierarchy: navigations can be declared on a (mapped) base type.
+                for (var type = clrType; type != null && type != typeof(object); type = type.BaseType)
+                {
+                    if (_navigationNamesByClrType.TryGetValue(type, out var navigationNames) && navigationNames.Contains(propertyName))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        private sealed class IgnoreNavigationsContractResolver : Newtonsoft.Json.Serialization.DefaultContractResolver
+        {
+            private readonly Func<Type, string, bool> _isNavigation;
+
+            public IgnoreNavigationsContractResolver(Func<Type, string, bool> isNavigation)
+            {
+                _isNavigation = isNavigation;
+            }
+
+            protected override IList<Newtonsoft.Json.Serialization.JsonProperty> CreateProperties(Type type, Newtonsoft.Json.MemberSerialization memberSerialization)
+            {
+                return base.CreateProperties(type, memberSerialization)
+                    .Where(property => !_isNavigation(type, property.UnderlyingName))
+                    .ToList();
+            }
         }
 
         #endregion
@@ -202,39 +307,19 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
             return source.Model.FindEntityType(entityClrType);
         }
 
-        private static object CreatePrimaryKeyStringOrInstance(this DbContext source, object entity, CloneOptions options)
+        /// <summary>
+        /// Returns the primary key of the entity, or null when the entity type has no primary key (e.g. owned types without own key).
+        /// </summary>
+        private static PrimaryKey CreatePrimaryKey(this DbContext source, object entity)
         {
             var entityType = source.FindCurrentEntityType(entity.GetType(), null, null);
             var primaryKeyProperties = entityType?.FindPrimaryKey()?.Properties.Select(p => p.PropertyInfo).ToList();
-            if (primaryKeyProperties == null)
+            if (primaryKeyProperties == null || primaryKeyProperties.Any(p => p == null))
             {
-                // no primary key, then use instance as key.
-                return entity;
+                return null;
             }
 
-            string primaryKeyString = null;
-            Func<object, string> serializeMethod;
-            
-            if (options.SerializationMethod == SerializationMethods.SystemTextJson)
-            {
-                System.Text.Json.JsonSerializerOptions jsonSerializerOptions = new()
-                {
-                    ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.Preserve,
-                    WriteIndented = true
-                };
-                serializeMethod = (object idPart) => System.Text.Json.JsonSerializer.Serialize(idPart, jsonSerializerOptions);
-            }
-            else // Default SerializationMethods.NewtonsoftJson
-            {
-                var jsonSettings = new Newtonsoft.Json.JsonSerializerSettings
-                {
-                    PreserveReferencesHandling = Newtonsoft.Json.PreserveReferencesHandling.All,
-                    TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Auto,
-                    ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore,
-                };
-                serializeMethod = (object idPart) => Newtonsoft.Json.JsonConvert.SerializeObject(idPart, jsonSettings);
-            }
-
+            var values = new object[primaryKeyProperties.Count];
             for (int i = 0; i < primaryKeyProperties.Count; i++)
             {
                 var primaryKeyProperty = primaryKeyProperties[i];
@@ -243,20 +328,37 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                 if (idPart?.GetType() != primaryKeyProperty.PropertyType)
                 {
                     throw new NotSupportedException(
-                        $"CreatePrimaryKeyString only can handle id of type '{primaryKeyProperty.PropertyType.FullName}', passed id of type '{idPart?.GetType().FullName}'");
+                        $"CreatePrimaryKey only can handle id of type '{primaryKeyProperty.PropertyType.FullName}', passed id of type '{idPart?.GetType().FullName}'");
                 }
 
-                string separator = "";
-                if (!string.IsNullOrWhiteSpace(primaryKeyString))
-                {
-                    separator = "-";
-                }
-
-                string idPartString = idPart.GetType() == typeof(string) ? idPart?.ToString() : serializeMethod(idPart);
-                primaryKeyString = primaryKeyString + separator + idPartString;
+                values[i] = idPart;
             }
 
-            return entityType.Name + "-" + primaryKeyString;
+            return new PrimaryKey(entityType.Name, values);
+        }
+
+        private sealed class PrimaryKey : IEquatable<PrimaryKey>
+        {
+            private readonly string _entityTypeName;
+            private readonly object[] _values;
+
+            public PrimaryKey(string entityTypeName, object[] values)
+            {
+                _entityTypeName = entityTypeName;
+                _values = values;
+            }
+
+            public bool Equals(PrimaryKey other)
+            {
+                return other != null
+                    && _entityTypeName == other._entityTypeName
+                    && StructuralComparisons.StructuralEqualityComparer.Equals(_values, other._values);
+            }
+
+            public override bool Equals(object obj) => Equals(obj as PrimaryKey);
+
+            public override int GetHashCode()
+                => HashCode.Combine(_entityTypeName, StructuralComparisons.StructuralEqualityComparer.GetHashCode(_values));
         }
 
         private static object ConvertToCollectionType(Type collectionType, Type entityType, ICollection collectionValue)
@@ -361,24 +463,24 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
         #region Reset Properties
 
-        private static void ResetNavigationProperties(this DbContext source, object entity, string definingNavigationName, IReadOnlyEntityType definingEntityType, Dictionary<object, object> references, object clonedEntity, CloneOptions options)
+        private static void ResetNavigationProperties(this DbContext source, object entity, string definingNavigationName, IReadOnlyEntityType definingEntityType, object clonedEntity, CloneContext context)
         {
             var entityType = source.FindCurrentEntityType(entity.GetType(), definingNavigationName, definingEntityType);
             if (entityType != null)
             {
                 foreach (var navigation in entityType.GetNavigations())
                 {
-                    ResetNavigationProperty(source, entity, references, clonedEntity, navigation, options);
+                    ResetNavigationProperty(source, entity, clonedEntity, navigation, context);
                 }
 
                 foreach (var navigation in entityType.GetSkipNavigations())
                 {
-                    ResetSkipNavigationProperty(source, entity, references, clonedEntity, navigation, options);
+                    ResetSkipNavigationProperty(source, entity, clonedEntity, navigation, context);
                 }
             }
         }
 
-        private static void ResetNavigationProperty<TNavigation>(DbContext source, object entity, Dictionary<object, object> references, object clonedEntity, TNavigation navigation, CloneOptions options)
+        private static void ResetNavigationProperty<TNavigation>(DbContext source, object entity, object clonedEntity, TNavigation navigation, CloneContext context)
             where TNavigation : IReadOnlyNavigation
         {
             var navigationValue = navigation.PropertyInfo?.GetValue(entity);
@@ -391,21 +493,21 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                         ResetProperty(foreignKeyProperty, clonedEntity);
                     }
                 }
-           
+
                 if (navigation.IsCollection)
                 {
-                    var collection = source.InternalCloneCollection(references, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue, options);
+                    var collection = source.InternalCloneCollection(context, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue);
                     navigation.PropertyInfo.SetValue(clonedEntity, collection);
                 }
                 else
                 {
-                    var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, references, options);
+                    var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, context);
                     navigation.PropertyInfo.SetValue(clonedEntity, clonedPropertyValue);
                 }
             }
         }
 
-        private static void ResetSkipNavigationProperty<TNavigation>(DbContext source, object entity, Dictionary<object, object> references, object clonedEntity, TNavigation navigation, CloneOptions options)
+        private static void ResetSkipNavigationProperty<TNavigation>(DbContext source, object entity, object clonedEntity, TNavigation navigation, CloneContext context)
             where TNavigation : IReadOnlySkipNavigation
         {
             var navigationValue = navigation.PropertyInfo?.GetValue(entity);
@@ -421,12 +523,12 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
                 if (navigation.IsCollection)
                 {
-                    var collection = source.InternalCloneCollection(references, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue, options);
+                    var collection = source.InternalCloneCollection(context, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue);
                     navigation.PropertyInfo.SetValue(clonedEntity, collection);
                 }
                 else
                 {
-                    var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, references, options);
+                    var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, context);
                     navigation.PropertyInfo.SetValue(clonedEntity, clonedPropertyValue);
                 }
             }
@@ -471,75 +573,117 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
         #region Merge properties
 
-        private static void MergeNavigationProperties(this DbContext source, object toEntity, object fromEntity, string definingNavigationName, IReadOnlyEntityType definingEntityType)
+        /// <summary>
+        /// PreservePrimaryKeyIdentity: the same entity was loaded more than once (e.g. via different include paths).
+        /// Navigations that are loaded on this instance, but not (yet) on the earlier clone, are cloned and added to the earlier clone.
+        /// Navigations that are loaded on both are visited as well, so deeper includes on this instance are merged too,
+        /// and collection items that are only loaded on this instance are added to the collection of the earlier clone.
+        /// </summary>
+        private static void MergeNavigationProperties(this DbContext source, object entity, string definingNavigationName, IReadOnlyEntityType definingEntityType, object earlierClonedEntity, CloneContext context)
         {
-            var entityType = source.FindCurrentEntityType(toEntity.GetType(), definingNavigationName, definingEntityType);
-            if (entityType != null)
+            var entityType = source.FindCurrentEntityType(entity.GetType(), definingNavigationName, definingEntityType);
+            if (entityType == null)
             {
-                foreach (var navigation in entityType.GetNavigations())
+                return;
+            }
+
+            foreach (var navigation in entityType.GetNavigations())
+            {
+                MergeNavigationProperty(source, entity, earlierClonedEntity, navigation, navigation.IsCollection, navigation.Name, navigation.DeclaringEntityType, context,
+                    () => ResetNavigationProperty(source, entity, earlierClonedEntity, navigation, context));
+            }
+
+            foreach (var navigation in entityType.GetSkipNavigations())
+            {
+                MergeNavigationProperty(source, entity, earlierClonedEntity, navigation, navigation.IsCollection, navigation.Name, navigation.DeclaringEntityType, context,
+                    () => ResetSkipNavigationProperty(source, entity, earlierClonedEntity, navigation, context));
+            }
+        }
+
+        private static void MergeNavigationProperty(DbContext source, object entity, object earlierClonedEntity, IReadOnlyPropertyBase navigation, bool isCollection, string navigationName, IReadOnlyEntityType declaringEntityType, CloneContext context, Action cloneNavigationIntoEarlierClone)
+        {
+            var navigationValue = navigation.PropertyInfo?.GetValue(entity);
+            if (navigationValue == null)
+            {
+                return;
+            }
+
+            var earlierNavigationValue = navigation.PropertyInfo.GetValue(earlierClonedEntity);
+            var earlierHasNoValue = earlierNavigationValue == null ||
+                                    (isCollection && !((IEnumerable)earlierNavigationValue).Cast<object>().Any());
+
+            if (earlierHasNoValue)
+            {
+                cloneNavigationIntoEarlierClone();
+                return;
+            }
+
+            // Both loaded: visit the related entities, so navigations included deeper on this instance are merged as well.
+            if (isCollection)
+            {
+                // The collections can contain different items, e.g. when the same entity is loaded via
+                // include paths with different filters (filtered include). Add the items that are missing.
+                var missingClonedItems = new List<object>();
+                foreach (var item in (IEnumerable)navigationValue)
                 {
-                    MergeNavigationProperty(source, toEntity, fromEntity, navigation);
+                    var clonedItem = source.InternalClone(item, navigationName, declaringEntityType, context);
+
+                    // Reference check: entities may override Equals, but we need to know whether this exact clone is present.
+                    if (!((IEnumerable)earlierNavigationValue).Cast<object>().Any(existing => ReferenceEquals(existing, clonedItem)) &&
+                        !missingClonedItems.Any(missing => ReferenceEquals(missing, clonedItem)))
+                    {
+                        missingClonedItems.Add(clonedItem);
+                    }
                 }
 
-                foreach (var navigation in entityType.GetSkipNavigations())
+                if (missingClonedItems.Count > 0)
                 {
-                    MergeSkipNavigationProperty(source, toEntity, fromEntity, navigation);
+                    AddToCollection(navigation, earlierClonedEntity, earlierNavigationValue, missingClonedItems);
                 }
             }
-        }
-
-        private static void MergeNavigationProperty<TNavigation>(DbContext source, object toEntity, object fromEntity, TNavigation navigation)
-                where TNavigation : IReadOnlyNavigation
-        {
-            var toEntityNavigationValue = navigation.PropertyInfo?.GetValue(toEntity);
-            if (toEntityNavigationValue == null)
+            else
             {
-                //if (navigation.IsOnDependent)
-                //{
-                //    foreach (var foreignKeyProperty in navigation.ForeignKey.Properties)
-                //    {
-                //        MergeProperty(foreignKeyProperty, toEntity, fromEntity);
-                //    }
-                //}
-
-                var fromEntityNavigationValue = navigation.PropertyInfo?.GetValue(fromEntity);
-                navigation.PropertyInfo.SetValue(toEntity, fromEntityNavigationValue);
+                source.InternalClone(navigationValue, navigationName, declaringEntityType, context);
             }
         }
 
-        private static void MergeSkipNavigationProperty<TNavigation>(DbContext source, object toEntity, object fromEntity, TNavigation navigation)
-            where TNavigation : IReadOnlySkipNavigation
+        private static void AddToCollection(IReadOnlyPropertyBase navigation, object entity, object collection, List<object> itemsToAdd)
         {
-            var toEntityNavigationValue = navigation.PropertyInfo?.GetValue(toEntity);
-            if (toEntityNavigationValue == null)
+            var collectionItemType = navigation.ClrType.IsArray
+                ? navigation.ClrType.GetElementType()
+                : navigation.ClrType.GenericTypeArguments[0];
+
+            // Mutable non-generic list (List<T>, Collection<T>, ...)
+            if (collection is IList list && !list.IsReadOnly && !list.IsFixedSize)
             {
-                //if (navigation.ForeignKey != null && navigation.IsOnDependent)
-                //{
-                //    foreach (var foreignKeyProperty in navigation.ForeignKey.Properties)
-                //    {
-                //        MergeProperty(foreignKeyProperty, toEntity, fromEntity);
-                //    }
-                //}
-            
-                var fromEntityNavigationValue = navigation.PropertyInfo?.GetValue(fromEntity);
-                navigation.PropertyInfo.SetValue(toEntity, fromEntityNavigationValue);
+                foreach (var item in itemsToAdd)
+                {
+                    list.Add(item);
+                }
+                return;
             }
+
+            // Mutable generic collection (HashSet<T>, ...)
+            var genericCollectionType = typeof(ICollection<>).MakeGenericType(collectionItemType);
+            if (genericCollectionType.IsInstanceOfType(collection) &&
+                !(bool)genericCollectionType.GetProperty(nameof(ICollection<object>.IsReadOnly)).GetValue(collection))
+            {
+                var addMethod = genericCollectionType.GetMethod(nameof(ICollection<object>.Add));
+                foreach (var item in itemsToAdd)
+                {
+                    addMethod.Invoke(collection, new[] { item });
+                }
+                return;
+            }
+
+            // Fixed size or read-only (e.g. arrays): replace with a new collection of the same type containing all items.
+            var allItems = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(collectionItemType));
+            foreach (var item in ((IEnumerable)collection).Cast<object>().Concat(itemsToAdd))
+            {
+                allItems.Add(item);
+            }
+            navigation.PropertyInfo.SetValue(entity, ConvertToCollectionType(collection.GetType(), collectionItemType, allItems));
         }
-
-        //private static void MergeProperty(IReadOnlyProperty property, object entity, object clonedEntity)
-        //{
-        //    if (property.PropertyInfo == null)
-        //    {
-        //        return;
-        //    }
-
-        //    var firstValue = property.PropertyInfo.GetValue(entity);
-        //    var secondValue = property.PropertyInfo.GetValue(clonedEntity);
-        //    if (firstValue == null)
-        //    {
-        //        property.PropertyInfo.SetValue(entity, secondValue);
-        //    }
-        //}
 
         #endregion
     }
