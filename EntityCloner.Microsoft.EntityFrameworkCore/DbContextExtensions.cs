@@ -548,11 +548,24 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                 {
                     var collection = source.InternalCloneCollection(context, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue);
                     SetNavigationValue(navigation, clonedEntity, collection);
+
+                    if (!navigation.IsOnDependent)
+                    {
+                        foreach (var clonedDependent in (IEnumerable)collection)
+                        {
+                            ResetForeignKeyProperties(navigation.ForeignKey, clonedDependent);
+                        }
+                    }
                 }
                 else
                 {
                     var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, context);
                     SetNavigationValue(navigation, clonedEntity, clonedPropertyValue);
+
+                    if (!navigation.IsOnDependent)
+                    {
+                        ResetForeignKeyProperties(navigation.ForeignKey, clonedPropertyValue);
+                    }
                 }
             }
             else
@@ -562,7 +575,24 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
         }
 
         /// <summary>
-        /// Navigations are excluded from the shallow clone, so a value initialized by the constructor (e.g. an empty collection)
+        /// The foreign key of a cloned dependent still refers to the source principal. When the relationship has no inverse navigation
+        /// on the dependent, it is not reset while cloning the dependent itself, so reset it from the principal side.
+        /// </summary>
+        private static void ResetForeignKeyProperties(IReadOnlyForeignKey foreignKey, object clonedDependent)
+        {
+            if (clonedDependent == null)
+            {
+                return;
+            }
+
+            foreach (var foreignKeyProperty in foreignKey.Properties)
+            {
+                ResetProperty(foreignKeyProperty, clonedDependent);
+            }
+        }
+
+        /// <summary>
+        /// Navigations are excluded
         /// would remain on the clone. Keep the clone in line with the source, where the navigation is null.
         /// </summary>
         private static void ResetNullNavigationProperty(IReadOnlyPropertyBase navigation, object clonedEntity)

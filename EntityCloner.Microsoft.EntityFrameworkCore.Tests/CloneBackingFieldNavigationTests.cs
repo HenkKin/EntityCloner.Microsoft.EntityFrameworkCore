@@ -72,6 +72,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore.Tests
             var magazine = Assert.Single(clone.GetMagazines());
             Assert.Equal("Magazine1", magazine.Title);
             Assert.Equal(0, magazine.Id);
+            Assert.Equal(0, magazine.LibraryId);
             Assert.DoesNotContain(magazine, entity.GetMagazines());
         }
 
