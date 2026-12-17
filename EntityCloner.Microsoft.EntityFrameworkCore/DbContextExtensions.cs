@@ -147,6 +147,8 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
         /// EF Core navigations are excluded from serialization: they are cloned one by one by <see cref="ResetNavigationProperties"/>.
         /// Without this exclusion every entity was serialized together with the complete graph reachable via its
         /// (inverse) navigations, which made cloning O(n^2) in the number of entities.
+        /// Unmapped properties that reference entities (directly or as a collection) are excluded as well, so they are empty on the clone;
+        /// unmapped scalar properties are still copied.
         /// </summary>
         private static object CreateShallowClone(this DbContext source, object entity, CloneContext context)
         {
