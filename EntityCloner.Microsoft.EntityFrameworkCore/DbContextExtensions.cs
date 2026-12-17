@@ -213,6 +213,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
             public static ModelSerializers For(IModel model) => Cache.GetValue(model, m => new ModelSerializers(m));
 
             private readonly IReadOnlyDictionary<Type, HashSet<string>> _navigationNamesByClrType;
+            private readonly HashSet<Type> _entityClrTypes;
 
             public Newtonsoft.Json.JsonSerializerSettings NewtonsoftJsonSettings { get; }
             public System.Text.Json.JsonSerializerOptions SystemTextJsonOptions { get; }
@@ -227,12 +228,16 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                             entityType.GetNavigations().Select(n => n.Name)
                                 .Concat(entityType.GetSkipNavigations().Select(n => n.Name)))));
 
+                _entityClrTypes = new HashSet<Type>(model.GetEntityTypes()
+                    .Where(entityType => !entityType.HasSharedClrType)
+                    .Select(entityType => entityType.ClrType));
+
                 NewtonsoftJsonSettings = new Newtonsoft.Json.JsonSerializerSettings
                 {
                     PreserveReferencesHandling = Newtonsoft.Json.PreserveReferencesHandling.All,
                     TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Auto,
                     ReferenceLoopHandling = Newtonsoft.Json.ReferenceLoopHandling.Ignore,
-                    ContractResolver = new IgnoreNavigationsContractResolver(IsNavigation)
+                    ContractResolver = new IgnoreNavigationsContractResolver(IsExcludedFromShallowClone)
                 };
 
                 var typeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver();
@@ -245,7 +250,8 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
                     for (int i = typeInfo.Properties.Count - 1; i >= 0; i--)
                     {
-                        if (typeInfo.Properties[i].AttributeProvider is PropertyInfo propertyInfo && IsNavigation(typeInfo.Type, propertyInfo.Name))
+                        var jsonPropertyInfo = typeInfo.Properties[i];
+                        if (jsonPropertyInfo.AttributeProvider is MemberInfo memberInfo && IsExcludedFromShallowClone(typeInfo.Type, memberInfo.Name, jsonPropertyInfo.PropertyType))
                         {
                             typeInfo.Properties.RemoveAt(i);
                         }
@@ -257,6 +263,50 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                     ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.Preserve,
                     TypeInfoResolver = typeInfoResolver
                 };
+            }
+
+            /// <summary>
+            /// Navigations are cloned separately. Unmapped properties (e.g. [NotMapped] or Ignore) referring to entities
+            /// are left empty: they are not persisted and would otherwise be cloned without their own navigations.
+            /// </summary>
+            private bool IsExcludedFromShallowClone(Type clrType, string propertyName, Type propertyType)
+            {
+                return IsNavigation(clrType, propertyName) || IsEntityReference(propertyType);
+            }
+
+            private bool IsEntityReference(Type propertyType)
+            {
+                if (propertyType == null || propertyType == typeof(string))
+                {
+                    return false;
+                }
+
+                if (IsEntityClrType(propertyType))
+                {
+                    return true;
+                }
+
+                var elementType = propertyType.IsArray
+                    ? propertyType.GetElementType()
+                    : (propertyType.IsGenericType && propertyType.GetGenericTypeDefinition() == typeof(IEnumerable<>)
+                        ? propertyType
+                        : propertyType.GetInterfaces().FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>)))
+                        ?.GenericTypeArguments[0];
+
+                return elementType != null && IsEntityClrType(elementType);
+            }
+
+            private bool IsEntityClrType(Type type)
+            {
+                for (var current = type; current != null && current != typeof(object); current = current.BaseType)
+                {
+                    if (_entityClrTypes.Contains(current))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
             }
 
             private bool IsNavigation(Type clrType, string propertyName)
@@ -276,9 +326,9 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
         private sealed class IgnoreNavigationsContractResolver : Newtonsoft.Json.Serialization.DefaultContractResolver
         {
-            private readonly Func<Type, string, bool> _isNavigation;
+            private readonly Func<Type, string, Type, bool> _isNavigation;
 
-            public IgnoreNavigationsContractResolver(Func<Type, string, bool> isNavigation)
+            public IgnoreNavigationsContractResolver(Func<Type, string, Type, bool> isNavigation)
             {
                 _isNavigation = isNavigation;
             }
@@ -286,7 +336,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
             protected override IList<Newtonsoft.Json.Serialization.JsonProperty> CreateProperties(Type type, Newtonsoft.Json.MemberSerialization memberSerialization)
             {
                 return base.CreateProperties(type, memberSerialization)
-                    .Where(property => !_isNavigation(type, property.UnderlyingName))
+                    .Where(property => !_isNavigation(type, property.UnderlyingName, property.PropertyType))
                     .ToList();
             }
         }
@@ -483,7 +533,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
         private static void ResetNavigationProperty<TNavigation>(DbContext source, object entity, object clonedEntity, TNavigation navigation, CloneContext context)
             where TNavigation : IReadOnlyNavigation
         {
-            var navigationValue = navigation.PropertyInfo?.GetValue(entity);
+            var navigationValue = GetNavigationValue(navigation, entity);
             if (navigationValue != null)
             {
                 if (navigation.IsOnDependent)
@@ -497,20 +547,65 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                 if (navigation.IsCollection)
                 {
                     var collection = source.InternalCloneCollection(context, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue);
-                    navigation.PropertyInfo.SetValue(clonedEntity, collection);
+                    SetNavigationValue(navigation, clonedEntity, collection);
                 }
                 else
                 {
                     var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, context);
-                    navigation.PropertyInfo.SetValue(clonedEntity, clonedPropertyValue);
+                    SetNavigationValue(navigation, clonedEntity, clonedPropertyValue);
                 }
+            }
+            else
+            {
+                ResetNullNavigationProperty(navigation, clonedEntity);
+            }
+        }
+
+        /// <summary>
+        /// Navigations are excluded from the shallow clone, so a value initialized by the constructor (e.g. an empty collection)
+        /// would remain on the clone. Keep the clone in line with the source, where the navigation is null.
+        /// </summary>
+        private static void ResetNullNavigationProperty(IReadOnlyPropertyBase navigation, object clonedEntity)
+        {
+            if (GetNavigationValue(navigation, clonedEntity) != null)
+            {
+                SetNavigationValue(navigation, clonedEntity, null);
+            }
+        }
+
+        /// <summary>
+        /// Reads the navigation via its property, or via its backing field when there is no property (field-only navigation).
+        /// </summary>
+        private static object GetNavigationValue(IReadOnlyPropertyBase navigation, object entity)
+        {
+            if (navigation.PropertyInfo?.GetMethod != null)
+            {
+                return navigation.PropertyInfo.GetValue(entity);
+            }
+
+            return navigation.FieldInfo?.GetValue(entity);
+        }
+
+        /// <summary>
+        /// Writes the navigation via its backing field (like EF Core does by default), or via the property setter when there is no backing field.
+        /// Navigations without backing field and without setter (e.g. computed properties) are skipped.
+        /// </summary>
+        private static void SetNavigationValue(IReadOnlyPropertyBase navigation, object entity, object value)
+        {
+            if (navigation.FieldInfo != null)
+            {
+                navigation.FieldInfo.SetValue(entity, value);
+            }
+            else if (navigation.PropertyInfo?.SetMethod != null)
+            {
+                navigation.PropertyInfo.SetValue(entity, value);
             }
         }
 
         private static void ResetSkipNavigationProperty<TNavigation>(DbContext source, object entity, object clonedEntity, TNavigation navigation, CloneContext context)
             where TNavigation : IReadOnlySkipNavigation
         {
-            var navigationValue = navigation.PropertyInfo?.GetValue(entity);
+            var navigationValue = GetNavigationValue(navigation, entity);
             if (navigationValue != null)
             {
                 if (navigation.ForeignKey != null && navigation.IsOnDependent)
@@ -524,13 +619,17 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
                 if (navigation.IsCollection)
                 {
                     var collection = source.InternalCloneCollection(context, navigation.ClrType.GenericTypeArguments[0], navigation.Name, navigation.DeclaringEntityType, (IEnumerable)navigationValue);
-                    navigation.PropertyInfo.SetValue(clonedEntity, collection);
+                    SetNavigationValue(navigation, clonedEntity, collection);
                 }
                 else
                 {
                     var clonedPropertyValue = source.InternalClone(navigationValue, navigation.Name, navigation.DeclaringEntityType, context);
-                    navigation.PropertyInfo.SetValue(clonedEntity, clonedPropertyValue);
+                    SetNavigationValue(navigation, clonedEntity, clonedPropertyValue);
                 }
+            }
+            else
+            {
+                ResetNullNavigationProperty(navigation, clonedEntity);
             }
         }
 
@@ -602,13 +701,13 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
 
         private static void MergeNavigationProperty(DbContext source, object entity, object earlierClonedEntity, IReadOnlyPropertyBase navigation, bool isCollection, string navigationName, IReadOnlyEntityType declaringEntityType, CloneContext context, Action cloneNavigationIntoEarlierClone)
         {
-            var navigationValue = navigation.PropertyInfo?.GetValue(entity);
+            var navigationValue = GetNavigationValue(navigation, entity);
             if (navigationValue == null)
             {
                 return;
             }
 
-            var earlierNavigationValue = navigation.PropertyInfo.GetValue(earlierClonedEntity);
+            var earlierNavigationValue = GetNavigationValue(navigation, earlierClonedEntity);
             var earlierHasNoValue = earlierNavigationValue == null ||
                                     (isCollection && !((IEnumerable)earlierNavigationValue).Cast<object>().Any());
 
@@ -682,7 +781,7 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore
             {
                 allItems.Add(item);
             }
-            navigation.PropertyInfo.SetValue(entity, ConvertToCollectionType(collection.GetType(), collectionItemType, allItems));
+            SetNavigationValue(navigation, entity, ConvertToCollectionType(collection.GetType(), collectionItemType, allItems));
         }
 
         #endregion
