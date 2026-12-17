@@ -65,6 +65,9 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore.Tests.TestModels
             modelBuilder.Entity<ArticleTranslation>().HasKey(x => new { x.ArticleId, x.LocaleId });
             modelBuilder.Entity<ArticleTranslation>().Property(x => x.LocaleId).ValueGeneratedOnAdd();
 
+            modelBuilder.Entity<Library>().HasMany(x => x.Books).WithOne(x => x.Library).HasForeignKey(x => x.LibraryId);
+            modelBuilder.Entity<Library>().HasMany<Magazine>("_magazines").WithOne().HasForeignKey(x => x.LibraryId);
+
             base.OnModelCreating(modelBuilder);
 
             // These entities are dynamically added below

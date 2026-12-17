@@ -73,36 +73,25 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore.Tests
                 .AsNoTracking()
                 .SingleAsync();
 
-            switch (serializationMethod)
-            {
-                case SerializationMethods.SystemTextJson:
-                    // Act
-                    await Assert.ThrowsAsync<NotSupportedException>(async () =>
-                    {
-                        await TestDbContext.CloneAsync(entity, new CloneOptions { SerializationMethod = serializationMethod });
-                    });
-                    break;
+            // Act
+            // Each entity is serialized with its runtime type (navigations are cloned separately),
+            // so abstract navigation types are supported by both serialization methods.
+            var clone = await TestDbContext.CloneAsync(entity, new CloneOptions { SerializationMethod = serializationMethod });
 
-                default:
-                    // Act
-                    var clone = await TestDbContext.CloneAsync(entity, new CloneOptions { SerializationMethod = serializationMethod });
+            // Assert
+            Assert.NotNull(clone);
+            Assert.Equal(0, clone.Id);
+            Assert.Equal(_order.Description, clone.Description);
 
-                    // Assert
-                    Assert.NotNull(clone);
-                    Assert.Equal(0, clone.Id);
-                    Assert.Equal(_order.Description, clone.Description);
+            // Verify payment is cloned and type is preserved
+            Assert.NotNull(clone.Payment);
+            Assert.Equal(0, clone.Payment.Id);
+            Assert.IsType<CreditCardPayment>(clone.Payment);
 
-                    // Verify payment is cloned and type is preserved
-                    Assert.NotNull(clone.Payment);
-                    Assert.Equal(0, clone.Payment.Id);
-                    Assert.IsType<CreditCardPayment>(clone.Payment);
-
-                    var clonedCreditCard = (CreditCardPayment)clone.Payment;
-                    Assert.Equal("1234-5678-9012-3456", clonedCreditCard.CardNumber);
-                    Assert.Equal("John Doe", clonedCreditCard.CardHolder);
-                    Assert.Equal(150.00m, clonedCreditCard.Amount);
-                    break;
-            }         
+            var clonedCreditCard = (CreditCardPayment)clone.Payment;
+            Assert.Equal("1234-5678-9012-3456", clonedCreditCard.CardNumber);
+            Assert.Equal("John Doe", clonedCreditCard.CardHolder);
+            Assert.Equal(150.00m, clonedCreditCard.Amount);
         }
 
         [Theory]
@@ -128,33 +117,19 @@ namespace EntityCloner.Microsoft.EntityFrameworkCore.Tests
 
 
             // Act + Assert
-            switch (serializationMethod)
-            {
-                case SerializationMethods.SystemTextJson:
-                    // Act
-                    await Assert.ThrowsAsync<NotSupportedException>(async () =>
-                    {
-                        await TestDbContext.CloneAsync(entity, new CloneOptions { SerializationMethod = serializationMethod });
-                    });
-                    break;
+            var clone = await TestDbContext.CloneAsync(entity, new CloneOptions { SerializationMethod = serializationMethod });
 
-                default:
-                    // Act
-                    var clone = await TestDbContext.CloneAsync(entity, new CloneOptions { SerializationMethod = serializationMethod });
+            // Assert
+            Assert.NotNull(clone);
+            Assert.Equal(0, clone.Id);
+            Assert.NotNull(clone.Payment);
+            Assert.Equal(0, clone.Payment.Id);
+            Assert.IsType<BankTransferPayment>(clone.Payment);
 
-                    // Assert
-                    Assert.NotNull(clone);
-                    Assert.Equal(0, clone.Id);
-                    Assert.NotNull(clone.Payment);
-                    Assert.Equal(0, clone.Payment.Id);
-                    Assert.IsType<BankTransferPayment>(clone.Payment);
-
-                    var clonedBankTransfer = (BankTransferPayment)clone.Payment;
-                    Assert.Equal("IT60X0542811101000000123456", clonedBankTransfer.Iban);
-                    Assert.Equal("Test Bank", clonedBankTransfer.BankName);
-                    Assert.Equal(300.00m, clonedBankTransfer.Amount);
-                    break;
-            }
+            var clonedBankTransfer = (BankTransferPayment)clone.Payment;
+            Assert.Equal("IT60X0542811101000000123456", clonedBankTransfer.Iban);
+            Assert.Equal("Test Bank", clonedBankTransfer.BankName);
+            Assert.Equal(300.00m, clonedBankTransfer.Amount);
         }
     }
 }

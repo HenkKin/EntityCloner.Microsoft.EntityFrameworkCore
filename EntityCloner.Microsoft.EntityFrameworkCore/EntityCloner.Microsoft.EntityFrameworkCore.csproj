@@ -12,7 +12,16 @@
 		<PackageTags>Clone DeepClone Entity Entities Include ThenInclude Core EntityFramework EF</PackageTags>
 		<Description>Cloning entities using EntityFrameworkCore configuration</Description>
 		<Copyright>Henk Kin</Copyright>
-		<Version>10.1.1</Version>
+		<Version>10.2.0</Version>
+		<PackageReleaseNotes>
+10.2.0
+- Performance: entities are cloned shallowly and navigations are cloned separately, instead of serializing the complete reachable graph. Large graphs with inverse navigations no longer scale quadratically.
+- Behavior change: a navigation that is null in the source is now also null on the clone, even when the constructor initializes it (e.g. with an empty collection). Code that adds items to such a navigation on the clone without a null check may need to initialize it first.
+- Behavior change: unmapped properties referencing entities (directly or as a collection) are no longer cloned; unmapped scalar properties are still copied.
+- New: support for navigations accessed through backing fields, including read-only and field-only navigations.
+- Behavior change: navigations are written through their backing field when available (like EF Core does), so custom logic in navigation setters is no longer invoked while cloning.
+- Fix: foreign keys of cloned dependents are reset as well when the dependent has no navigation back to the principal.
+		</PackageReleaseNotes>
 		<PublishRepositoryUrl>true</PublishRepositoryUrl>
 		<EmbedUntrackedSources>true</EmbedUntrackedSources>
 		<IncludeSymbols>true</IncludeSymbols>
